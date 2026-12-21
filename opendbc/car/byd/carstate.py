@@ -3,7 +3,7 @@ import copy
 from opendbc.car import Bus, structs
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.byd.values import DBC, CarControllerParams as CCP
+from opendbc.car.byd.values import BydFlags, DBC, CarControllerParams as CCP
 from opendbc.car.interfaces import CarStateBase
 
 GearShifter = structs.CarState.GearShifter
@@ -21,6 +21,7 @@ class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
     self.lkas_hud = {}
+    self.eps_dropout_frames = 0
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -36,18 +37,22 @@ class CarState(CarStateBase):
 
     # steering wheel
     ret.steeringAngleDeg = cp.vl["STEER_MODULE_2"]["STEER_ANGLE_2"]
-    ret.steeringTorque = cp.vl["STEERING_TORQUE"]["MAIN_TORQUE"]
+    # Match the v2 driver override signal while the EPS masks DRIVER_EPS_TORQUE.
+    ret.steeringTorque = cp.vl["STEERING_TORQUE"]["DRIVER_TORQUE"]
     ret.steeringTorqueEps = cp.vl["STEER_MODULE_2"]["DRIVER_EPS_TORQUE"]
-    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorqueEps) > CCP.STEER_DRIVER_OVERRIDE, 5)
+    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > CCP.STEER_DRIVER_TORQUE_OVERRIDE_NM, 5)
     ret.steeringDisengage = abs(ret.steeringTorqueEps) > CCP.STEER_DRIVER_DISENGAGE
 
     # LKAS_STATE follows the BYD TJA_STATE_* enum: 0=Off, 1=Passive, 2/3=Active, 4=Fault.
     # LKS_PREPARED on the EPS is also 1 at route start before any engagement, so it can't be
     # used directly as a fault flag - the camera-side fault state is the reliable indicator.
-    ret.steerFaultTemporary = int(cp_cam.vl["LKAS_HUD_ADAS"]["LKAS_STATE"]) == 4
+    eps = cp.vl["STEERING_TORQUE"]
+    dropout = eps["LKS_PREPARED"] and eps["CRUISE_ACTIVATED"]
+    self.eps_dropout_frames = self.eps_dropout_frames + 1 if dropout else 0
+    ret.steerFaultTemporary = int(cp_cam.vl["LKAS_HUD_ADAS"]["LKAS_STATE"]) == 4 or self.eps_dropout_frames > 50
 
     # gas / brake
-    ret.gasPressed = cp.vl["DRIVE_STATE"]["RAW_THROTTLE"] > 0
+    ret.gasPressed = cp.vl["PEDAL"]["GAS_PEDAL"] > 0.10
     ret.brakePressed = bool(cp.vl["DRIVE_STATE"]["BRAKE_PRESSED"])
 
     # gear
@@ -58,8 +63,14 @@ class CarState(CarStateBase):
     ret.rightBlinker = bool(cp.vl["STALKS"]["RIGHT_BLINKER"])
 
     # blind spot monitor
-    ret.leftBlindspot = cp.vl["BSD_RADAR"]["LEFT_APPROACH"] != 0
-    ret.rightBlindspot = cp.vl["BSD_RADAR"]["RIGHT_APPROACH"] != 0
+    if self.CP.flags & BydFlags.HAS_BSM:
+      radar = cp.vl["BSD_RADAR"]
+      stamp = cp.ts_nanos["BSD_RADAR"]["LEFT_APPROACH"]
+      # Never interpret stale or absent blind-spot data as a clear lane.
+      age = cp.ts_nanos["WHEELSPEED_CLEAN"]["WHEELSPEED_CLEAN"] - stamp
+      stale = not stamp or age > 250_000_000
+      ret.leftBlindspot = stale or radar["LEFT_APPROACH"] != 0
+      ret.rightBlindspot = stale or radar["RIGHT_APPROACH"] != 0
 
     # doors / belt
     ret.doorOpen = any((

@@ -419,6 +419,8 @@ bool safety_tx_hook(CANPacket_t *msg) {
 }
 
 int safety_fwd_hook(int bus_num, int addr) {
+  // Both computations must see the same clock, including the first frame after a gap.
+  safety_ts = microsecond_timer_get();
   current_copy = &safety_b;
   int destination_bus_b = fwd_hook_copy(bus_num, addr);
   current_copy = &safety_a;

@@ -26,12 +26,13 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   SAFETY_MODEL = CarParams.SafetyModel.byd
 
   RELAY_MALFUNCTION_ADDRS = {0: (STEERING_MODULE_ADAS, LKAS_HUD_ADAS)}
-  FWD_BLACKLISTED_ADDRS = {2: [STEERING_MODULE_ADAS, LKAS_HUD_ADAS]}
-  TX_MSGS = [[STEERING_MODULE_ADAS, 0], [LKAS_HUD_ADAS, 0], [PCM_BUTTONS, 0]]
+  FWD_BLACKLISTED_ADDRS = {}  # stock camera passes until accepted TX
+  TX_MSGS = [[STEERING_MODULE_ADAS, 0], [LKAS_HUD_ADAS, 0]]
 
   MAIN_BUS = 0
   CAM_BUS = 2
 
+  GAS_PRESSED_THRESHOLD = 10
   STEER_ANGLE_MAX = 390  # deg, EPS fault limit
   DEG_TO_CAN = 10
 
@@ -72,8 +73,8 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     return self.packer.make_can_msg_safety("DRIVE_STATE", self.MAIN_BUS, values)
 
   def _user_gas_msg(self, gas):
-    values = {"RAW_THROTTLE": int(gas * 100)}
-    return self.packer.make_can_msg_safety("DRIVE_STATE", self.MAIN_BUS, values)
+    values = {"GAS_PEDAL": gas * 0.01}
+    return self.packer.make_can_msg_safety("PEDAL", self.MAIN_BUS, values)
 
   def test_cruise_states(self):
     for state in range(8):
@@ -90,8 +91,7 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
         values = {**dict(zip(buttons, pressed, strict=True)), "SET_ME_1_1": 1, "SET_ME_1_2": 1}
         with self.subTest(cruise_engaged=cruise_engaged, controls_allowed=controls_allowed, buttons=pressed):
           msg = self.packer.make_can_msg_safety("PCM_BUTTONS", self.MAIN_BUS, values)
-          should_tx = not any(pressed[:-1]) and (not pressed[-1] or cruise_engaged)
-          self.assertEqual(should_tx, self._tx(msg))
+          self.assertFalse(self._tx(msg))  # v2 cannot inject any button, including cancel
 
   # BYD uses get_max_angle_delta_vm and get_max_angle_vm for lateral accel and jerk limits
   def test_angle_cmd_when_enabled(self):
@@ -101,10 +101,10 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   def test_lateral_accel_limit(self):
     for speed in np.linspace(0, 40, 100):
       speed = max(speed, 1)
-      # match both CAN encoding (0.1 kph/LSB) and VEHICLE_SPEED_FACTOR=1000 rounding in UPDATE_VEHICLE_SPEED
+      # match both CAN encoding (0.0713 kph/LSB) and VEHICLE_SPEED_FACTOR=1000 rounding in UPDATE_VEHICLE_SPEED
       sent = speed + 1
-      sent_can = away_round(sent / 0.1 * 3.6) * 0.1 / 3.6
-      speed = round(sent_can * 1000) / 1000 - 1
+      sent_can = away_round(sent / 0.0713 * 3.6) * 0.0713 / 3.6
+      speed = away_round(sent_can * 1000) / 1000 - 1
       for sign in (-1, 1):
         self.safety.set_controls_allowed(True)
         self._reset_speed_measurement(speed + 1)  # safety fudges the speed
@@ -132,10 +132,10 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   def test_lateral_jerk_limit(self):
     for speed in np.linspace(0, 40, 100):
       speed = max(speed, 1)
-      # match both CAN encoding (0.1 kph/LSB) and VEHICLE_SPEED_FACTOR=1000 rounding in UPDATE_VEHICLE_SPEED
+      # match both CAN encoding (0.0713 kph/LSB) and VEHICLE_SPEED_FACTOR=1000 rounding in UPDATE_VEHICLE_SPEED
       sent = speed + 1
-      sent_can = away_round(sent / 0.1 * 3.6) * 0.1 / 3.6
-      speed = round(sent_can * 1000) / 1000 - 1
+      sent_can = away_round(sent / 0.0713 * 3.6) * 0.0713 / 3.6
+      speed = away_round(sent_can * 1000) / 1000 - 1
       for sign in (-1, 1):
         self.safety.set_controls_allowed(True)
         self._reset_speed_measurement(speed + 1)  # safety fudges the speed

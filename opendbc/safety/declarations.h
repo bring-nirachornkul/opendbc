@@ -322,6 +322,12 @@ typedef struct {
 
   RxStatus rx_status[MAX_RX_CHECKS];  // dynamic state of current_safety_config.rx_checks
 
+  // Last accepted replacement on each lateral channel, per redundant copy.
+  uint32_t byd_steer_ts;
+  uint32_t byd_hud_ts;
+  bool byd_steer_seen;
+  bool byd_hud_seen;
+
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;

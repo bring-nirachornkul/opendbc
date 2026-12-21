@@ -71,6 +71,13 @@ void ignition_can_hook(const CANPacket_t *msg) {
     prev_counter_tesla = counter;
   }
 
+  // Atto 3 v2: DRIVE_STATE.GEAR is present when the car is powered.
+  if (msg_matches(msg, 0x242U, 0U, 8U)) {
+    uint8_t gear = msg->data[5] & 0x7U;
+    ignition_can = (gear >= 1U) && (gear <= 4U);
+    ignition_can_cnt = 0U;
+  }
+
   // Mazda exception
   if (msg_matches(msg, 0x9EU, 0U, 8U)) {
     ignition_can = (msg->data[0] >> 5) == 0x6U;
