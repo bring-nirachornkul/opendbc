@@ -2,6 +2,7 @@ import os
 import time
 
 from opendbc.car import gen_empty_fingerprint
+from opendbc.car.byd.identification import match_atto3
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.carlog import carlog
 from opendbc.car.structs import CarParams, CarParamsT
@@ -39,7 +40,7 @@ interface_names = _get_interface_names()
 interfaces = load_interfaces(interface_names)
 
 
-def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, dict]]:
+def can_fingerprint(can_recv: CanRecvCallable, *, changed_lengths: set[int] | None = None) -> tuple[str | None, dict[int, dict]]:
   finger = gen_empty_fingerprint()
   candidate_cars = {i: all_legacy_fingerprint_cars() for i in [0, 1]}  # attempt fingerprint on both bus 0 and 1
   frame = 0
@@ -56,6 +57,10 @@ def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, di
         if can.src < 128:
           if can.src not in finger:
             finger[can.src] = {}
+          # The final map alone hides a bad length followed by a good one.
+          if changed_lengths is not None and can.src in (0, 2) and can.address < 0x800:
+            if finger[can.src].get(can.address, len(can.dat)) != len(can.dat):
+              changed_lengths.add(can.src)
           finger[can.src][can.address] = len(can.dat)
 
         for b in candidate_cars:
@@ -90,6 +95,12 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
   start_time = time.monotonic()
   if not skip_fw_query:
+    # A previous partial BYD result may survive an ignition cycle. Request a
+    # normal fresh scan on the next live start. Never promote a cached partial
+    # match or add diagnostic traffic to replay.
+    if cached_params is not None and cached_params.brand == "byd" and not os.environ.get("REPLAY") and not fixed_fingerprint:
+      if not match_fw_to_car(list(cached_params.carFw), cached_params.carVin, log=False)[1]:
+        cached_params = None
     if cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
        (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache:
       carlog.warning("Using cached CarParams")
@@ -126,7 +137,11 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
   # CAN fingerprint
   # drain CAN socket so we get the latest messages
   can_recv()
-  car_fingerprint, finger = can_fingerprint(can_recv)
+  # A brand fuzzy callback would run before the CAN check and could override
+  # another car. Only consider a recovery after both normal matchers abstain.
+  check_atto3 = not (cached or skip_fw_query or fixed_fingerprint or fw_candidates) and vin.startswith("LGX")
+  changed_lengths: set[int] = set()
+  car_fingerprint, finger = can_fingerprint(can_recv, changed_lengths=changed_lengths if check_atto3 else None)
 
   exact_match = True
   source = CarParams.FingerprintSource.can
@@ -136,12 +151,18 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
     car_fingerprint = list(fw_candidates)[0]
     source = CarParams.FingerprintSource.fw
     exact_match = exact_fw_match
+  elif check_atto3 and car_fingerprint is None and not changed_lengths:
+    car_fingerprint = match_atto3(vin, car_fw, finger)
+    if car_fingerprint is not None:
+      source = CarParams.FingerprintSource.fw
+      exact_match = False
 
   if fixed_fingerprint:
     car_fingerprint = fixed_fingerprint
     source = CarParams.FingerprintSource.fixed
 
   carlog.error({"event": "fingerprinted", "car_fingerprint": str(car_fingerprint), "source": source, "fuzzy": not exact_match,
+                "atto3_length_conflict": bool(changed_lengths) if check_atto3 else None,
                 "cached": cached, "fw_count": len(car_fw), "ecu_responses": list(ecu_rx_addrs), "vin_rx_addr": vin_rx_addr,
                 "vin_rx_bus": vin_rx_bus, "fingerprints": repr(finger), "fw_query_time": fw_query_time})
 
